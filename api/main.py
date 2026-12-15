@@ -1,6 +1,8 @@
+import csv
+import io
 from contextlib import asynccontextmanager
 from typing import Any
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.triage import TicketTriageEngine
@@ -20,7 +22,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow frontend/index.html opened in a browser to call this API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -30,7 +31,6 @@ app.add_middleware(
 
 
 def validate_payload(payload: dict[str, Any]) -> tuple[str, str]:
-    """Extract and validate subject and body from an incoming JSON dictionary."""
     subject = str(payload.get("subject") or "").strip()
     body = str(payload.get("body") or "").strip()
 
@@ -45,7 +45,6 @@ def validate_payload(payload: dict[str, Any]) -> tuple[str, str]:
 
 @app.get("/health")
 def health_check() -> dict[str, Any]:
-    """Quick health endpoint to verify the server and models are loaded."""
     engine = getattr(app.state, "engine", None)
     return {
         "status": "ok" if engine is not None else "initializing",
@@ -65,7 +64,6 @@ def predict_endpoint(
         ],
     )
 ) -> dict[str, Any]:
-    """Predict queue, priority, and routing strategy for an incoming support ticket."""
     subject, body = validate_payload(payload)
 
     try:
@@ -74,3 +72,66 @@ def predict_endpoint(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Inference error: {exc}") from exc
+
+
+@app.post("/predict-batch")
+async def predict_batch_endpoint(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Process an uploaded CSV file with 'subject' and/or 'body' columns in bulk."""
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
+
+    raw_bytes = await file.read()
+    try:
+        decoded = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = raw_bytes.decode("latin-1")
+
+    reader = csv.DictReader(io.StringIO(decoded))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+
+    normalized_fields = {col.strip().lower(): col for col in reader.fieldnames if col}
+    if "subject" not in normalized_fields and "body" not in normalized_fields:
+        raise HTTPException(
+            status_code=422,
+            detail="CSV must contain at least a 'subject' or 'body' column.",
+        )
+
+    subj_col = normalized_fields.get("subject")
+    body_col = normalized_fields.get("body")
+
+    results: list[dict[str, Any]] = []
+    auto_count = 0
+    review_count = 0
+
+    for idx, row in enumerate(reader, start=1):
+        subject = (row.get(subj_col) or "").strip() if subj_col else ""
+        body = (row.get(body_col) or "").strip() if body_col else ""
+
+        if not subject and not body:
+            continue
+
+        pred = app.state.engine.predict(subject=subject, body=body)
+        if pred.get("auto_routed", False):
+            auto_count += 1
+        else:
+            review_count += 1
+
+
+        results.append({
+            "row": idx,
+            "subject": subject or "(No Subject)",
+            "queue": pred["queue"],
+            "queue_confidence": pred["queue_confidence"],
+            "priority": pred["priority"],
+            "priority_confidence": pred["priority_confidence"],
+            "nearest_similarity": pred["nearest_similarity"],
+            "routing_decision": pred["routing_decision"],
+        })
+
+    return {
+        "total_processed": len(results),
+        "auto_routed": auto_count,
+        "human_review": review_count,
+        "predictions": results,
+    }
